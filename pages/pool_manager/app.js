@@ -1075,6 +1075,7 @@ async function loadConfig() {
     document.getElementById("cfg-cooldown-seconds").value = currentConfig.cooldown_seconds ?? 1800;
     document.getElementById("cfg-ratelimit-cooldown").value = currentConfig.ratelimit_cooldown_seconds ?? 1800;
     document.getElementById("cfg-model-request-interval").value = currentConfig.model_request_interval_seconds ?? 3.0;
+    document.getElementById("cfg-enable-deep-sleep").checked = currentConfig.enable_deep_sleep !== false;
     document.getElementById("cfg-daily-reset-hour").value = currentConfig.daily_reset_hour ?? 2;
     document.getElementById("cfg-ratelimit-fails").value = currentConfig.ratelimit_allowed_fails ?? 0;
     document.getElementById("cfg-timeout-fails").value = currentConfig.timeout_allowed_fails ?? 2;
@@ -1818,6 +1819,7 @@ document.getElementById("btn-save-config").addEventListener("click", async () =>
     cooldown_seconds: parseInt(document.getElementById("cfg-cooldown-seconds").value, 10) || 1800,
     ratelimit_cooldown_seconds: parseFloat(document.getElementById("cfg-ratelimit-cooldown").value) || 1800.0,
     model_request_interval_seconds: parseFloat(document.getElementById("cfg-model-request-interval").value) || 0.0,
+    enable_deep_sleep: document.getElementById("cfg-enable-deep-sleep").checked,
     daily_reset_hour: parseInt(document.getElementById("cfg-daily-reset-hour").value, 10) || 2,
     ratelimit_allowed_fails: parseInt(document.getElementById("cfg-ratelimit-fails").value, 10) || 0,
     timeout_allowed_fails: parseInt(document.getElementById("cfg-timeout-fails").value, 10) || 2,

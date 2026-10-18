@@ -130,6 +130,12 @@
     "default": false,
     "hint": "开启后，同组内节点失败时优先按权重在同组内重新选择其他节点重试，而非立即跨组回退。适合同模型多区域/多 Key 部署场景。"
   },
+  "enable_deep_sleep": {
+    "description": "启用死节点/欠费深度休眠 (Deep Sleep)",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，遇到 502/彻底阵亡或上游欠费时将深度休眠至次日凌晨自动解冻复活；关闭后仅按常规熔断冷却时长封禁，到期自动重试。"
+  },
   "daily_reset_hour": {
     "description": "每日配额自动重置整点 (Daily Reset Hour)",
     "type": "int",

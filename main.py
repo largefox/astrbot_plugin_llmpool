@@ -105,6 +105,7 @@ class LLMPoolPlugin(star.Star):
         daily_reset_hour = int(self.config.get("daily_reset_hour", 2) or 2)
         ratelimit_cooldown = float(self.config.get("ratelimit_cooldown_seconds", 90.0) or 90.0)
         aggressive_allowed_fails = int(self.config.get("aggressive_allowed_fails", 3) or 3)
+        enable_deep_sleep = bool(self.config.get("enable_deep_sleep", True))
         self.circuit_breaker = CircuitBreaker(
             cooldown_time=cooldown_time,
             allowed_fails=int(self.config.get("allowed_fails", 1) or 1),
@@ -119,6 +120,7 @@ class LLMPoolPlugin(star.Star):
             persistence_path=db_dir / "circuit_state.json",
             daily_reset_hour=daily_reset_hour,
             ratelimit_cooldown_seconds=ratelimit_cooldown,
+            enable_deep_sleep=enable_deep_sleep,
         )
 
         model_group_alias = _normalize_alias_dict(self.config.get("model_group_alias"))
@@ -856,6 +858,10 @@ class LLMPoolPlugin(star.Star):
         # Update circuit breaker and router policies dynamically
         if "cooldown_seconds" in payload:
             self.circuit_breaker.cooldown_time = float(payload["cooldown_seconds"])
+        if "enable_deep_sleep" in payload:
+            self.circuit_breaker.enable_deep_sleep = bool(payload["enable_deep_sleep"])
+        if "daily_reset_hour" in payload:
+            self.circuit_breaker.daily_reset_hour = int(payload["daily_reset_hour"] or 2)
         if "allowed_fails" in payload:
             self.circuit_breaker.allowed_fails = int(payload["allowed_fails"])
         if "aggressive_allowed_fails" in payload:

@@ -2,6 +2,10 @@
 
 ## 1.0.4
 
+- **新增深度休眠 (Deep Sleep) 可配置开关**：
+  - 支持在插件配置及可视化管理面板中自主开启/关闭深度休眠功能；
+  - 开启后（默认），遇到 502/彻底阵亡或上游欠费时将深度休眠至次日凌晨整点自动解冻复活；
+  - 关闭后，仅按常规熔断冷却时长（`cooldown_seconds`）封禁，到期自动进入半开状态尝试复活探活，避免节点长时间处于不可用状态。
 - **完整支持外部程序工具调用 (Tool / Function Calling)**：
   - 新增 `OpenAIToolSetAdapter` 适配器，将客户端请求的 `tools` 与 `functions` 规范映射为 AstrBot `ToolSet` 协议，解决 AstrBot 内部因 `tools is None` 忽略上游模型返回工具调用的问题；
   - 完整保留 `messages` 历史上下文中 `assistant` 的 `tool_calls` 与 `tool` 角色的 `tool_call_id`，修复多轮工具调用时上游报错 400 Bad Request 的问题；

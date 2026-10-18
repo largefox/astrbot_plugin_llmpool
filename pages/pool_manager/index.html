@@ -535,6 +535,13 @@
               <input type="number" id="cfg-model-request-interval" class="form-control" value="3.0" step="0.5" min="0" max="60" />
               <small class="form-hint">短时间内优先分流至同组其他模型（防 429）；设为 0 不限制</small>
             </div>
+            <div class="form-group" style="justify-content: center;">
+              <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; margin-top: 0.5rem;">
+                <input type="checkbox" id="cfg-enable-deep-sleep" checked />
+                <span>启用上游死节点/欠费深度休眠 (Deep Sleep)</span>
+              </label>
+              <small class="form-hint">开启后 502/欠费节点休眠至次日凌晨重置；关闭后仅按常规熔断冷却封禁</small>
+            </div>
             <div class="form-group">
               <label>每日配额重置整点 (小时)</label>
               <input type="number" id="cfg-daily-reset-hour" class="form-control" value="2" min="0" max="23" />

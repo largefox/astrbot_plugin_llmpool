@@ -288,6 +288,7 @@ class CircuitBreaker:
         persistence_path: Path | str | None = None,
         daily_reset_hour: int = 2,
         ratelimit_cooldown_seconds: float = 90.0,
+        enable_deep_sleep: bool = True,
     ) -> None:
         self.cooldown_time = cooldown_time
         self.allowed_fails = allowed_fails
@@ -295,6 +296,7 @@ class CircuitBreaker:
         self.window_seconds = window_seconds
         self.daily_reset_hour = daily_reset_hour
         self.ratelimit_cooldown_seconds = ratelimit_cooldown_seconds
+        self.enable_deep_sleep = enable_deep_sleep
         self.allowed_fails_policy = allowed_fails_policy or {
             ErrorCategory.UPSTREAM_DEAD.value: 0,
             ErrorCategory.INSUFFICIENT_QUOTA.value: 0,
@@ -346,16 +348,21 @@ class CircuitBreaker:
             now = time.monotonic()
             now_wall = time.time()
 
-            # Check if deep sleep has reached daily reset time (e.g. 02:00)
-            if state.is_deep_sleep and now_wall >= state.deep_sleep_epoch:
-                state.is_deep_sleep = False
-                state.is_open = False
-                state.half_open = True
-                state.is_canary = True
-                state.cooldown_until = 0.0
-                state.failures.clear()
-                self._persist_state()
-                return True
+            # Check if deep sleep has reached daily reset time (e.g. 02:00) or feature disabled
+            if state.is_deep_sleep:
+                if not self.enable_deep_sleep:
+                    state.is_deep_sleep = False
+                    state.cooldown_until = min(state.cooldown_until, now + self.cooldown_time)
+                    self._persist_state()
+                elif now_wall >= state.deep_sleep_epoch:
+                    state.is_deep_sleep = False
+                    state.is_open = False
+                    state.half_open = True
+                    state.is_canary = True
+                    state.cooldown_until = 0.0
+                    state.failures.clear()
+                    self._persist_state()
+                    return True
 
             if not state.is_open:
                 return True
@@ -439,11 +446,16 @@ class CircuitBreaker:
 
             # Relaxed deep-sleep qualification: only for persistent dead channel (502/UPSTREAM_DEAD)
             # or insufficient quota, or long consecutive failures (>= 4) with zero availability on standard nodes.
-            should_deep_sleep = allow_deep_sleep and (
-                category in {ErrorCategory.UPSTREAM_DEAD, ErrorCategory.INSUFFICIENT_QUOTA}
-                or (
-                    state.consecutive_failures >= 4
-                    and state.get_recent_availability() < 0.15
+            # Gated by self.enable_deep_sleep switch.
+            should_deep_sleep = (
+                self.enable_deep_sleep
+                and allow_deep_sleep
+                and (
+                    category in {ErrorCategory.UPSTREAM_DEAD, ErrorCategory.INSUFFICIENT_QUOTA}
+                    or (
+                        state.consecutive_failures >= 4
+                        and state.get_recent_availability() < 0.15
+                    )
                 )
             )
 
