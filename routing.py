@@ -57,6 +57,33 @@ class PoolMember:
             return 45.0  # Aggressive mode defaults to relaxed 45s quick recovery
         return default_cooldown
 
+    def __getitem__(self, item: Any) -> Any:
+        """Allow dict-like or tuple-like subscript access for backward compatibility."""
+        if isinstance(item, str):
+            try:
+                return getattr(self, item)
+            except AttributeError:
+                raise KeyError(item) from None
+        if isinstance(item, int):
+            fields = (
+                self.provider_id,
+                self.weight,
+                self.max_parallel_requests,
+                self.rpm,
+                self.supports_vision,
+                self.model_name,
+                self.group_name,
+                self.aggressive_mode,
+                self.timeout_seconds,
+                self.cooldown_seconds,
+            )
+            return fields[item]
+        raise TypeError(f"'{type(self).__name__}' indices must be integers or strings, not {type(item).__name__}")
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Allow dict-like .get() access for backward compatibility."""
+        return getattr(self, key, default)
+
 
 def normalize_members(raw_members: Any) -> list[PoolMember]:
     """Normalize plugin config entries into a stable, deduplicated member list.

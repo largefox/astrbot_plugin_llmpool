@@ -810,11 +810,12 @@ class ProviderLLMPool(Provider):
 
             # Weighted failover: if enabled and this is a retry, re-pick from same-group candidates by weight
             if enable_weighted_failover and attempt_count > 0 and remaining_candidates:
-                current_grp = remaining_candidates[0][0].group_name or "default"
-                same_group = [(i, c) for i, c in enumerate(remaining_candidates) if (c[0].group_name or "default") == current_grp]
+                first_cand_member = remaining_candidates[0][0]
+                current_grp = first_cand_member.group_name or "default"
+                same_group = [(i, cand) for i, cand in enumerate(remaining_candidates) if (cand[0].group_name or "default") == current_grp]
                 if len(same_group) > 1:
                     import random as _rng
-                    weights = [max(1, c[0][0].weight) for _, c in same_group]
+                    weights = [max(1, cand[0].weight) for _, cand in same_group]
                     total_w = sum(weights)
                     needle = _rng.random() * total_w
                     upto = 0.0

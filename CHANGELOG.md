@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.5
+
+- **修复加权故障转移下标访问报错 (`TypeError: 'PoolMember' object is not subscriptable`)**：
+  - 修复 `text_chat` 开启加权故障转移 (`enable_weighted_failover`) 并在节点重试时，错误地对 `PoolMember` 对象进行二次下标取值导致抛错的问题；
+  - `PoolMember` 数据类补充 `__getitem__` 与 `.get()` 方法，提供字典与序列式下标访问兼容性，增强鲁棒性。
+
 ## 1.0.4
 
 - **新增深度休眠 (Deep Sleep) 可配置开关**：
