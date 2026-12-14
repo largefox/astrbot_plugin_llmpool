@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, replace
 import random
 import time
@@ -26,6 +27,7 @@ class PoolMember:
     aggressive_mode: bool = False
     timeout_seconds: float = 0.0
     cooldown_seconds: float = 0.0
+    max_context_tokens: int = 0
 
     @property
     def group_names(self) -> tuple[str, ...]:
@@ -138,6 +140,10 @@ def normalize_members(raw_members: Any) -> list[PoolMember]:
             cooldown_sec = float(raw.get("cooldown_seconds", 0.0) or 0.0)
         except (TypeError, ValueError):
             cooldown_sec = 0.0
+        try:
+            max_ctx = int(raw.get("max_context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            max_ctx = 0
 
         new_member = PoolMember(
             provider_id=provider_id,
@@ -150,6 +156,7 @@ def normalize_members(raw_members: Any) -> list[PoolMember]:
             aggressive_mode=aggressive_mode,
             timeout_seconds=max(0.0, timeout_sec),
             cooldown_seconds=max(0.0, cooldown_sec),
+            max_context_tokens=max(0, max_ctx),
         )
 
         if provider_id in seen:
@@ -167,6 +174,7 @@ def normalize_members(raw_members: Any) -> list[PoolMember]:
                 aggressive_mode=old_member.aggressive_mode,
                 timeout_seconds=old_member.timeout_seconds,
                 cooldown_seconds=old_member.cooldown_seconds,
+                max_context_tokens=old_member.max_context_tokens or new_member.max_context_tokens,
             )
             seen[provider_id] = merged_member
             for idx, item in enumerate(result):
@@ -219,6 +227,46 @@ def unique_provider_ids(members: Iterable[PoolMember]) -> list[str]:
     return [member.provider_id for member in members]
 
 
+def estimate_request_tokens(
+    *,
+    prompt: str | None = None,
+    contexts: Any = None,
+    system_prompt: str | None = None,
+) -> int:
+    """Fast heuristic token estimator (CJK ~1.5 chars/token, ASCII ~4 chars/token)."""
+    cjk_chars = 0
+    other_chars = 0
+
+    def _acc(text: Any) -> None:
+        nonlocal cjk_chars, other_chars
+        if not isinstance(text, str) or not text:
+            return
+        for ch in text:
+            if "\u4e00" <= ch <= "\u9fff":
+                cjk_chars += 1
+            else:
+                other_chars += 1
+
+    _acc(system_prompt)
+    _acc(prompt)
+    if isinstance(contexts, list):
+        for item in contexts:
+            if isinstance(item, dict):
+                content = item.get("content")
+            else:
+                content = getattr(item, "content", None)
+            if isinstance(content, str):
+                _acc(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        _acc(part.get("text"))
+                    else:
+                        _acc(getattr(part, "text", None))
+
+    return int((cjk_chars / 1.5) + (other_chars / 4.0))
+
+
 class UsageBasedRouter:
     """Intelligent router matching LiteLLM's usage-based-routing-v2, with fallback chains."""
 
@@ -248,10 +296,11 @@ class UsageBasedRouter:
         self._congestion_request_counter: int = 0
         self._last_dispatched_at: dict[str, float] = {}
         self._last_model_dispatched_at: dict[str, float] = {}
+        self._recent_dispatches: dict[str, deque[float]] = {}
         self._lock = asyncio.Lock()
 
     def mark_dispatched(self, member: PoolMember | str, model_name: str | None = None) -> None:
-        """Record dispatch timestamp for a node/model to enforce anti-rate-limit spacing."""
+        """Record dispatch timestamp for a node/model to enforce anti-rate-limit spacing and RPM tracking."""
         now = time.monotonic()
         if isinstance(member, PoolMember):
             pid = member.provider_id
@@ -261,8 +310,24 @@ class UsageBasedRouter:
             m_name = str(model_name or "").strip()
         if pid:
             self._last_dispatched_at[pid] = now
+            window = self._recent_dispatches.setdefault(pid, deque())
+            window.append(now)
+            cutoff = now - 60.0
+            while window and window[0] < cutoff:
+                window.popleft()
         if m_name:
             self._last_model_dispatched_at[m_name] = now
+
+    def get_recent_rpm_count(self, provider_id: str, now: float | None = None) -> int:
+        """Return number of dispatches to provider_id within the trailing 60-second window."""
+        window = self._recent_dispatches.get(provider_id)
+        if not window:
+            return 0
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - 60.0
+        while window and window[0] < cutoff:
+            window.popleft()
+        return len(window)
 
     def get_last_dispatched_at(self, provider_id: str) -> float:
         return self._last_dispatched_at.get(provider_id, 0.0)
@@ -274,9 +339,11 @@ class UsageBasedRouter:
         """Reset recent dispatch timestamps for a specific node or all nodes."""
         if node_id:
             self._last_dispatched_at.pop(node_id, None)
+            self._recent_dispatches.pop(node_id, None)
         else:
             self._last_dispatched_at.clear()
             self._last_model_dispatched_at.clear()
+            self._recent_dispatches.clear()
 
     async def set_manual_active_group(self, group_name: str | None) -> None:
         async with self._lock:
@@ -437,13 +504,25 @@ class UsageBasedRouter:
         strategy: str = "usage-based-routing-v2",
         require_vision: bool = False,
         request_interval_seconds: float | None = None,
+        estimated_tokens: int = 0,
+        enforce_hard_cap: bool = False,
     ) -> list[PoolMember]:
-        """Order members in a group considering circuit state, in-flight load, weight, and anti-rate-limit interval."""
+        """Order members in a group considering circuit state, context limits, load, RPM, and time-decayed QoS."""
         if require_vision:
             members = [m for m in members if m.supports_vision]
 
         if not members:
             return []
+
+        # Context-aware filtering: skip members whose context window cannot fit estimated_tokens
+        if estimated_tokens > 0:
+            fitting = [
+                m
+                for m in members
+                if m.max_context_tokens <= 0 or estimated_tokens <= int(m.max_context_tokens * 0.92)
+            ]
+            if fitting:
+                members = fitting
 
         # Filter strictly by circuit breaker: only truly available nodes can be dispatched
         available: list[PoolMember] = []
@@ -456,14 +535,28 @@ class UsageBasedRouter:
         if not available:
             return []
 
-        selection_pool = available
+        now = time.monotonic()
+
+        # Optional hard concurrency / RPM admission cap: return empty if every node in group is saturated
+        # so caller can spill over to the next tier instead of slamming upstream into 429s.
+        if enforce_hard_cap:
+            under_cap = [
+                m
+                for m in available
+                if self.circuit_breaker.get_state(m.provider_id).active_requests < max(1, m.max_parallel_requests)
+                and self.get_recent_rpm_count(m.provider_id, now) < max(1, m.rpm)
+            ]
+            if not under_cap:
+                return []
+            selection_pool = under_cap
+        else:
+            selection_pool = available
+
         interval = (
             self.model_request_interval_seconds
             if request_interval_seconds is None
             else float(request_interval_seconds or 0.0)
         )
-
-        now = time.monotonic()
 
         def _member_tier_and_elapsed(m: PoolMember) -> tuple[int, float]:
             prov_time = self._last_dispatched_at.get(m.provider_id, 0.0)
@@ -489,22 +582,32 @@ class UsageBasedRouter:
                 st = self.circuit_breaker.get_state(m.provider_id)
                 load_ratio = st.active_requests / max(1, m.max_parallel_requests)
 
-                # QoS factor: TTFT penalty and EWMA total latency penalty
-                # TTFT penalty covers streaming start speed; latency penalty covers responsiveness.
-                # Lower score is better.
-                ttft_penalty = min(st.ewma_ttft_ms / 3000.0, 3.0)
-                lat = max(st.ewma_latency_ms, 300.0)
+                # QoS factor: time-decayed TTFT and EWMA total latency penalties.
+                # TTFT weight is elevated because it reflects upstream congestion independent of output length.
+                eff_ttft = (
+                    st.get_effective_ewma_ttft(now)
+                    if hasattr(st, "get_effective_ewma_ttft")
+                    else st.ewma_ttft_ms
+                )
+                eff_lat = (
+                    st.get_effective_ewma_latency(now)
+                    if hasattr(st, "get_effective_ewma_latency")
+                    else st.ewma_latency_ms
+                )
+                ttft_penalty = min(eff_ttft / 3000.0, 3.0)
+                lat = max(eff_lat, 300.0)
                 if lat <= 16000.0:
                     latency_penalty = lat / 5000.0
                 else:
                     # Steep penalty for nodes exceeding normal completion window (e.g. 20s-50s timeouts)
                     latency_penalty = 3.2 + ((lat - 16000.0) / 3000.0)
-                qos_latency_penalty = (ttft_penalty * 0.10) + (latency_penalty * 0.35)
+                qos_latency_penalty = (ttft_penalty * 0.20) + (latency_penalty * 0.30)
 
                 # Availability penalty / bonus:
                 # Strictly penalize broken/failing nodes so they never steal requests from healthy nodes
                 # even if broken nodes currently have 0 active_requests.
                 sample_count = len(st.recent_call_times)
+                raw_avail = 1.0
                 if sample_count >= 2:
                     actual_success = sum(1 for _, s in st.recent_call_times if s)
                     raw_avail = actual_success / sample_count
@@ -524,17 +627,37 @@ class UsageBasedRouter:
                 # Aggressive node priority boost: healthy aggressive nodes get a priority boost to test/respond first
                 aggressive_bonus = 0.35 if (m.aggressive_mode and (sample_count < 2 or raw_avail >= 0.60)) else 0.0
 
+                # Gentle idle-exploration bonus: prevent healthy nodes from starving forever after a past spike
+                last_disp = self._last_dispatched_at.get(m.provider_id, 0.0)
+                idle_bonus = 0.0
+                if last_disp > 0.0 and not st.half_open and (sample_count < 2 or raw_avail >= 0.60):
+                    idle_secs = now - last_disp
+                    if idle_secs > 300.0:
+                        idle_bonus = min(0.25, ((idle_secs - 300.0) / 1800.0) * 0.25)
+
                 weight_bonus = (m.weight - 1) * 0.05
                 load_penalty = load_ratio * 0.40
+
+                # Sliding-window RPM pressure penalty: gently steer traffic away before hitting upstream 429
+                rpm_ratio = self.get_recent_rpm_count(m.provider_id, now) / max(1, m.rpm)
+                if rpm_ratio >= 1.0:
+                    rpm_penalty = 2.0 + (rpm_ratio - 1.0) * 2.0
+                elif rpm_ratio >= 0.7:
+                    rpm_penalty = (rpm_ratio - 0.7) * 1.5
+                else:
+                    rpm_penalty = 0.0
+
                 jitter = random.uniform(0.0, 0.02)
 
                 score = (
                     load_penalty
+                    + rpm_penalty
                     + qos_latency_penalty
                     + avail_penalty
                     + canary_penalty
                     - weight_bonus
                     - aggressive_bonus
+                    - idle_bonus
                     + jitter
                 )
 
@@ -700,6 +823,46 @@ class UsageBasedRouter:
 
         return False
 
+    def compute_dynamic_hedging_delay(
+        self,
+        group_members: Sequence[PoolMember],
+        global_hedging_delay: float,
+        *,
+        min_floor: float = 3.0,
+    ) -> float:
+        """Compute adaptive hedging delay for a group based on observed healthy EWMA latency.
+
+        Falls back to ``global_hedging_delay`` during cold start (no healthy samples yet).
+        """
+        cap = max(0.1, float(global_hedging_delay))
+        floor = min(min_floor, cap)
+        now = time.monotonic()
+        healthy_lats: list[float] = []
+
+        for m in group_members:
+            st = self.circuit_breaker.get_state(m.provider_id)
+            if not st.recent_call_times:
+                continue
+            sample_count = len(st.recent_call_times)
+            actual_success = sum(1 for _, s in st.recent_call_times if s)
+            if sample_count >= 2 and (actual_success / sample_count) < 0.50:
+                continue
+            eff_lat = (
+                st.get_effective_ewma_latency(now)
+                if hasattr(st, "get_effective_ewma_latency")
+                else st.ewma_latency_ms
+            )
+            healthy_lats.append(eff_lat)
+
+        if not healthy_lats:
+            return cap
+
+        healthy_lats.sort()
+        mid = len(healthy_lats) // 2
+        median_ms = healthy_lats[mid]
+        adaptive_sec = (median_ms * 1.8) / 1000.0
+        return min(cap, max(floor, adaptive_sec))
+
     async def order_candidates_with_fallback(
         self,
         members: list[PoolMember],
@@ -711,6 +874,8 @@ class UsageBasedRouter:
         congestion_latency_threshold_ms: float = 15000.0,
         strict_group: bool = False,
         request_interval_seconds: float | None = None,
+        estimated_tokens: int = 0,
+        enforce_hard_cap: bool = False,
     ) -> list[PoolMember]:
         """Order members through the fallback chain, taking up to max_attempts_per_group from each group.
 
@@ -724,6 +889,15 @@ class UsageBasedRouter:
 
         if not members:
             return []
+
+        if estimated_tokens > 0:
+            fitting = [
+                m
+                for m in members
+                if m.max_context_tokens <= 0 or estimated_tokens <= int(m.max_context_tokens * 0.92)
+            ]
+            if fitting:
+                members = fitting
 
         # Group members by their normalized group_names
         group_to_members: dict[str, list[PoolMember]] = {}
@@ -781,6 +955,8 @@ class UsageBasedRouter:
                 strategy=strategy,
                 require_vision=False,  # already filtered
                 request_interval_seconds=request_interval_seconds,
+                estimated_tokens=0,  # already filtered
+                enforce_hard_cap=enforce_hard_cap,
             )
 
             # Cap attempts per group if max_attempts_per_group > 0, matching LiteLLM's num_retries
@@ -798,6 +974,22 @@ class UsageBasedRouter:
                         m_dispatched = m
                     final_candidates.append(m_dispatched)
                     seen_pids.add(m.provider_id)
+
+        # Graceful fallback: if hard cap filtered out EVERY tier, re-run without hard cap so request is not dropped
+        if enforce_hard_cap and not final_candidates:
+            return await self.order_candidates_with_fallback(
+                members,
+                strategy=strategy,
+                require_vision=False,
+                primary_group=primary_group,
+                max_attempts_per_group=max_attempts_per_group,
+                enable_congestion_promotion=enable_congestion_promotion,
+                congestion_latency_threshold_ms=congestion_latency_threshold_ms,
+                strict_group=strict_group,
+                request_interval_seconds=request_interval_seconds,
+                estimated_tokens=0,
+                enforce_hard_cap=False,
+            )
 
         return final_candidates
 

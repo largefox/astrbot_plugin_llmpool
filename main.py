@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from .constants import (
 )
 from .key_manager import KeyManager
 from .lifecycle import (
+    detect_pool_selection,
     migrate_caption_references,
     reconcile_default_config,
     sanitize_plugin_members,
@@ -42,6 +45,23 @@ try:
     from .inspector import PromptInspector
 except ImportError:
     from inspector import PromptInspector
+
+try:
+    from .copilot import (
+        build_copilot_prompts,
+        build_node_health_summary,
+        extract_json_object,
+        redact_config_for_llm,
+        sanitize_copilot_patch,
+    )
+except ImportError:
+    from copilot import (
+        build_copilot_prompts,
+        build_node_health_summary,
+        extract_json_object,
+        redact_config_for_llm,
+        sanitize_copilot_patch,
+    )
 
 PLUGIN_NAME = "astrbot_plugin_llmpool"
 FALLBACK_PLUGIN_NAME = "astrbot_plugin_llm_pool"
@@ -133,7 +153,10 @@ class LLMPoolPlugin(star.Star):
             model_request_interval_seconds=model_request_interval,
         )
 
-        self.key_manager = KeyManager(quarantine_duration=3600.0)
+        self.key_manager = KeyManager(
+            quarantine_duration=3600.0,
+            ratelimit_cooldown=ratelimit_cooldown,
+        )
         self.inspector = PromptInspector(max_records=100, lease_seconds=12.0)
 
         bind_runtime(
@@ -216,6 +239,8 @@ class LLMPoolPlugin(star.Star):
             ("inspector/heartbeat", self.api_inspector_heartbeat, ["POST"], "Keep prompt inspector lease active"),
             ("inspector/records", self.api_inspector_records, ["GET"], "Get recent LLM prompt and response records"),
             ("inspector/clear", self.api_inspector_clear, ["POST"], "Clear captured prompt inspection records"),
+            ("copilot/assist", self.api_copilot_assist, ["POST"], "AI-assisted config diagnosis and safe redacted JSON patch generation"),
+            ("copilot/apply", self.api_copilot_apply, ["POST"], "Apply a user-confirmed AI Copilot config patch with automatic backup"),
         ]
         # Register for both metadata name ("astrbot_plugin_llmpool") and directory name ("astrbot_plugin_llm_pool")
         names_to_register = {PLUGIN_NAME, FALLBACK_PLUGIN_NAME}
@@ -381,30 +406,7 @@ class LLMPoolPlugin(star.Star):
         )
 
         # Detect whether llm-pool is selected as chat model or fallback model
-        pool_selection = {"is_chat_model": False, "is_fallback_model": False}
-        try:
-            acm = getattr(self.context, "astrbot_config_mgr", None)
-            default_conf = getattr(acm, "default_conf", None)
-            if default_conf is not None:
-                agent_runner = default_conf.get("agent_runner", {})
-                model_cfg = agent_runner.get("config", {}).get("model", {})
-                provider_id = str(model_cfg.get("provider_id") or "").strip()
-                fallback_ids = model_cfg.get("fallback_provider_ids") or []
-                # Collect all pool IDs (primary + dedicated)
-                pool_ids = {POOL_PROVIDER_ID}
-                try:
-                    from .lifecycle import resolve_dedicated_pools
-                except ImportError:
-                    from lifecycle import resolve_dedicated_pools
-                for p in resolve_dedicated_pools(self.config):
-                    pool_ids.add(p["id"])
-                pool_selection["is_chat_model"] = provider_id in pool_ids
-                if isinstance(fallback_ids, list):
-                    pool_selection["is_fallback_model"] = any(
-                        str(fid).strip() in pool_ids for fid in fallback_ids
-                    )
-        except Exception:
-            pass
+        pool_selection = self._detect_pool_selection()
 
         return json_response(
             {
@@ -415,6 +417,57 @@ class LLMPoolPlugin(star.Star):
                 "pool_selection": pool_selection,
             }
         )
+
+    def _pool_provider_ids(self) -> set[str]:
+        """Return the primary pool ID plus every dedicated pool ID."""
+        try:
+            from .lifecycle import resolve_dedicated_pools
+        except ImportError:
+            from lifecycle import resolve_dedicated_pools
+        pool_ids = {POOL_PROVIDER_ID}
+        for pool in resolve_dedicated_pools(self.config):
+            pool_id = str(pool.get("id") or "").strip()
+            if pool_id:
+                pool_ids.add(pool_id)
+        return pool_ids
+
+    def _detect_pool_selection(self) -> dict[str, bool]:
+        """Report whether any pool provider is wired into a chat slot.
+
+        AstrBot 4.30 renamed the root ``agent_runner`` block to ``agent`` and
+        stores the selected model under ``agent.config.model``.  Reading only
+        the legacy key made the dashboard report "pool not selected" even
+        though the configuration was correct.  ``detect_pool_selection``
+        accepts both layouts; the live ProviderManager state is used as a
+        second opinion.
+        """
+        pool_ids = self._pool_provider_ids()
+        state = {"is_chat_model": False, "is_fallback_model": False}
+
+        try:
+            acm = getattr(self.context, "astrbot_config_mgr", None)
+            confs = getattr(acm, "confs", None)
+            if isinstance(confs, dict) and confs:
+                state = detect_pool_selection(list(confs.values()), pool_ids)
+            else:
+                state = detect_pool_selection(
+                    getattr(acm, "default_conf", None), pool_ids
+                )
+
+            manager = getattr(self.context, "provider_manager", None)
+            if manager is not None:
+                current = getattr(manager, "curr_provider_inst", None)
+                current_cfg = getattr(current, "provider_config", None)
+                if isinstance(current_cfg, dict) and (
+                    str(current_cfg.get("id") or "").strip() in pool_ids
+                ):
+                    state["is_chat_model"] = True
+                if str(getattr(manager, "default_chat_provider_id", "") or "").strip() in pool_ids:
+                    state["is_chat_model"] = True
+        except Exception:
+            pass
+
+        return state
 
     async def api_get_hourly_profile(self) -> Any:
         node_id = request.query.get("node_id")
@@ -455,6 +508,8 @@ class LLMPoolPlugin(star.Star):
         node_id = payload.get("node_id")
         clear_history = bool(payload.get("clear_history", False))
         await self.circuit_breaker.reset(node_id, reset_metrics=True)
+        if self.key_manager:
+            await self.key_manager.reset(node_id)
         if hasattr(self.router, "reset_dispatch_history"):
             self.router.reset_dispatch_history(node_id)
         deleted_count = 0
@@ -803,12 +858,8 @@ class LLMPoolPlugin(star.Star):
         except RuntimeError:
             pass
 
-    async def api_save_config(self) -> Any:
-        payload = await request.json(default={})
-        if not isinstance(payload, dict):
-            return error_response("Payload must be a JSON object", status_code=400)
-
-        # Update and save
+    async def _apply_config_updates(self, payload: dict[str, Any]) -> None:
+        """Apply partial config updates, normalize template_list structures, persist, and sync runtime."""
         for k, v in payload.items():
             self.config[k] = v
 
@@ -858,6 +909,8 @@ class LLMPoolPlugin(star.Star):
         # Update circuit breaker and router policies dynamically
         if "cooldown_seconds" in payload:
             self.circuit_breaker.cooldown_time = float(payload["cooldown_seconds"])
+        if "ratelimit_cooldown_seconds" in payload:
+            self.circuit_breaker.ratelimit_cooldown_seconds = float(payload["ratelimit_cooldown_seconds"])
         if "enable_deep_sleep" in payload:
             self.circuit_breaker.enable_deep_sleep = bool(payload["enable_deep_sleep"])
         if "daily_reset_hour" in payload:
@@ -893,9 +946,153 @@ class LLMPoolPlugin(star.Star):
                         duplicate_provider_ids=reconciliation.duplicate_provider_ids,
                     )
         except Exception as sync_exc:
-            logger.warning("llm pool: api_save_config runtime sync failed (%s)", sync_exc)
+            logger.warning("llm pool: runtime sync failed (%s)", sync_exc)
 
+    async def api_save_config(self) -> Any:
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("Payload must be a JSON object", status_code=400)
+
+        await self._apply_config_updates(payload)
         return json_response({"ok": True, "config": dict(self.config)})
+
+    def _resolve_copilot_provider(self, requested_provider_id: str = "") -> tuple[Any, str]:
+        """Resolve which AstrBot LLM provider to use for AI Config Copilot."""
+        manager = getattr(self.context, "provider_manager", None)
+        inst_map = getattr(manager, "inst_map", {}) if manager else {}
+        req_id = str(requested_provider_id or "").strip()
+
+        if req_id and isinstance(inst_map, dict) and req_id in inst_map:
+            return inst_map[req_id], req_id
+
+        if isinstance(inst_map, dict):
+            if POOL_PROVIDER_ID in inst_map:
+                return inst_map[POOL_PROVIDER_ID], POOL_PROVIDER_ID
+            for pid, prov in inst_map.items():
+                if getattr(prov, "_llm_pool_owned", False):
+                    return prov, str(pid)
+
+        get_using = getattr(self.context, "get_using_provider", None)
+        if callable(get_using):
+            using_prov = get_using()
+            if using_prov is not None:
+                return using_prov, str(getattr(using_prov, "provider_config", {}).get("id") or "using_provider")
+
+        if isinstance(inst_map, dict) and inst_map:
+            first_pid, first_prov = next(iter(inst_map.items()))
+            return first_prov, str(first_pid)
+
+        raise RuntimeError("未找到可用的 LLM Provider，请先在 AstrBot 中启用至少一个模型提供商")
+
+    def _collect_available_provider_summaries(self) -> list[dict[str, Any]]:
+        """Collect redacted (no-key) list of available AstrBot providers for Copilot context."""
+        manager = getattr(self.context, "provider_manager", None)
+        inst_map = getattr(manager, "inst_map", {}) if manager else {}
+        excluded_ids = {POOL_PROVIDER_ID}
+        try:
+            from .lifecycle import resolve_dedicated_pools
+        except ImportError:
+            from lifecycle import resolve_dedicated_pools
+        for p in resolve_dedicated_pools(self.config):
+            excluded_ids.add(p["id"])
+        excluded_ids.discard("")
+
+        results: list[dict[str, Any]] = []
+        if isinstance(inst_map, dict):
+            for pid, prov in inst_map.items():
+                pid_str = str(pid).strip()
+                if not pid_str or pid_str in excluded_ids:
+                    continue
+                results.append({
+                    "provider_id": pid_str,
+                    "type": str(getattr(prov, "provider_config", {}).get("type") or ""),
+                    "model": str(getattr(prov, "get_model", lambda: "")() or ""),
+                })
+        return results
+
+    async def api_copilot_assist(self) -> Any:
+        """Analyze pool health or draft a safe redacted config patch using an AstrBot LLM provider."""
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            payload = {}
+        instruction = str(payload.get("instruction") or "").strip()
+        if not instruction:
+            return error_response("请输入配置需求或诊断问题", status_code=400)
+
+        requested_pid = str(payload.get("provider_id") or "").strip()
+        try:
+            provider, used_pid = self._resolve_copilot_provider(requested_pid)
+        except Exception as exc:
+            return error_response(str(exc), status_code=400)
+
+        redacted_cfg = redact_config_for_llm(dict(self.config))
+        node_stats = await self.metrics_store.get_node_stats(window_seconds=86400.0)
+        circuit_status = await self.circuit_breaker.get_all_status()
+        node_analysis = build_node_health_summary(node_stats, circuit_status)
+        available_providers = self._collect_available_provider_summaries()
+
+        system_prompt, user_prompt = build_copilot_prompts(
+            instruction=instruction,
+            redacted_config=redacted_cfg,
+            node_analysis=node_analysis,
+            available_providers=available_providers,
+        )
+
+        try:
+            response = await provider.text_chat(
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+            )
+            comp_text = ""
+            for attr in ("completion_text", "text"):
+                val = getattr(response, attr, None)
+                if isinstance(val, str) and val.strip():
+                    comp_text = val
+                    break
+            if not comp_text and isinstance(response, str):
+                comp_text = response
+            parsed = extract_json_object(comp_text)
+            safe_patch = sanitize_copilot_patch(parsed.get("patch"))
+            return json_response({
+                "ok": True,
+                "analysis": str(parsed.get("analysis") or ""),
+                "summary": str(parsed.get("summary") or ""),
+                "patch": safe_patch,
+                "has_changes": bool(safe_patch),
+                "provider_used": used_pid,
+            })
+        except Exception as exc:
+            logger.warning("llm pool: copilot assist failed (%s)", exc)
+            return error_response(f"AI 配置助手调用失败：{exc}", status_code=502)
+
+    async def api_copilot_apply(self) -> Any:
+        """Apply a user-confirmed Copilot patch after creating an automatic backup snapshot."""
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("Payload must be a JSON object", status_code=400)
+        safe_patch = sanitize_copilot_patch(payload.get("patch"))
+        if not safe_patch:
+            return error_response("没有可应用的安全配置字段", status_code=400)
+
+        backup_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_name = f"config.backup.{int(time.time())}.json"
+        backup_path = backup_dir / backup_name
+        try:
+            backup_path.write_text(
+                json.dumps(dict(self.config), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("llm pool: failed to write copilot backup snapshot (%s)", exc)
+
+        await self._apply_config_updates(safe_patch)
+        return json_response({
+            "ok": True,
+            "applied_keys": sorted(safe_patch.keys()),
+            "backup_file": backup_name,
+            "config": dict(self.config),
+        })
 
     # ==================== User Chat Commands ====================
 
@@ -951,6 +1148,8 @@ class LLMPoolPlugin(star.Star):
     async def pool_reset_command(self, event: AstrMessageEvent):
         """重置所有 LLM 节点的熔断冷却状态。"""
         await self.circuit_breaker.reset()
+        if self.key_manager:
+            await self.key_manager.reset()
         yield event.plain_result("⚡ 已成功重置所有模型的熔断冷却状态！全部节点已恢复为健康状态。")
 
     @filter.on_llm_request(priority=-99999)
@@ -973,6 +1172,8 @@ class LLMPoolPlugin(star.Star):
         cmd = match.group(1).lower()
         if cmd == "pool_reset":
             await self.circuit_breaker.reset()
+            if self.key_manager:
+                await self.key_manager.reset()
             text = "⚡ 已成功重置所有模型的熔断冷却状态！全部节点已恢复为健康状态。"
         else:
             text = await self._render_pool_status_result()
@@ -1086,6 +1287,12 @@ class LLMPoolPlugin(star.Star):
 
     async def terminate(self) -> None:
         await self._stop_api_server()
+        # Flush any pending (background) circuit-state writes before the
+        # runtime is unbound, so cooldown state survives the restart.
+        try:
+            await self.circuit_breaker.flush_persistence()
+        except Exception:
+            logger.debug("llm pool: failed to flush circuit state", exc_info=True)
         unbind_runtime(self.context)
 
         manager = self.context.provider_manager

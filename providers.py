@@ -26,13 +26,24 @@ from astrbot.core.provider.register import (
 from astrbot.core.utils.error_redaction import safe_error
 
 try:
+    from .circuit_breaker import (
+        is_content_safety_error,
+        is_non_retryable_client_error,
+    )
     from .constants import (
         POOL_DISPLAY_NAME,
         POOL_MODEL_NAME,
         POOL_PROVIDER_ID,
         POOL_PROVIDER_TYPE,
     )
-    from .routing import PoolMember, normalize_members, rotate_members, weighted_random_order
+    from .dsml_parser import has_dsml, parse_dsml_tool_calls, patch_dsml_response
+    from .routing import (
+        PoolMember,
+        estimate_request_tokens,
+        normalize_members,
+        rotate_members,
+        weighted_random_order,
+    )
     from .runtime import get_components, get_inspector, get_runtime
     from .vision_utils import (
         is_context_format_error,
@@ -41,13 +52,24 @@ try:
         sanitize_contexts,
     )
 except ImportError:
+    from circuit_breaker import (
+        is_content_safety_error,
+        is_non_retryable_client_error,
+    )
     from constants import (
         POOL_DISPLAY_NAME,
         POOL_MODEL_NAME,
         POOL_PROVIDER_ID,
         POOL_PROVIDER_TYPE,
     )
-    from routing import PoolMember, normalize_members, rotate_members, weighted_random_order
+    from dsml_parser import has_dsml, parse_dsml_tool_calls, patch_dsml_response
+    from routing import (
+        PoolMember,
+        estimate_request_tokens,
+        normalize_members,
+        rotate_members,
+        weighted_random_order,
+    )
     from runtime import get_components, get_inspector, get_runtime
     from vision_utils import (
         is_context_format_error,
@@ -134,9 +156,7 @@ class ProviderLLMPool(Provider):
         self._selection_lock = asyncio.Lock()
         self._round_robin_cursor = 0
         self._cooldown_until: dict[str, float] = {}
-        # Per-pool override cache (set by _resolve_candidates, read by text_chat/stream)
-        self._pool_request_timeout: float = 0.0
-        self._pool_stream_timeout: float = 0.0
+        self._vision_unsupported_ids: set[str] = set()
 
     def get_current_key(self) -> str:
         return ""
@@ -192,6 +212,48 @@ class ProviderLLMPool(Provider):
         """Backward-compatible alias — True if this instance is a dedicated pool."""
         return self._get_pool_config(plugin_config) is not None
 
+    def _resolve_pool_timeouts(
+        self,
+        plugin_config: Any,
+        requested_model: str | None = None,
+    ) -> tuple[float, float]:
+        """Compute per-request (request_timeout, stream_timeout) overrides without shared mutable state."""
+        pool_cfg = self._get_pool_config(plugin_config)
+        if pool_cfg is None and requested_model:
+            cleaned_model = str(requested_model).strip()
+            for dp in _resolve_dedicated_pools(plugin_config):
+                if cleaned_model in (dp.get("model_name"), dp.get("group")):
+                    pool_cfg = dp
+                    break
+        if pool_cfg:
+            return (
+                float(pool_cfg.get("request_timeout_seconds") or 0.0),
+                float(pool_cfg.get("stream_timeout") or 0.0),
+            )
+        return (0.0, 0.0)
+
+    def _mark_member_vision_unsupported(
+        self,
+        plugin_config: Any,
+        provider_id: str,
+    ) -> None:
+        """Record a member as non-vision in memory and persist config without blocking the event loop."""
+        self._vision_unsupported_ids.add(provider_id)
+        for m_cfg in plugin_config.get("members", []):
+            if isinstance(m_cfg, dict) and m_cfg.get("provider_id") == provider_id:
+                m_cfg["supports_vision"] = False
+                save_fn = getattr(plugin_config, "save_config", None)
+                if callable(save_fn):
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(asyncio.to_thread(save_fn))
+                    except RuntimeError:
+                        try:
+                            save_fn()
+                        except Exception:
+                            pass
+                break
+
     async def test(self, timeout: float = 45.0) -> None:
         # Validate the pool wiring without consuming an upstream API call.
         candidates, plugin_config = await self._resolve_candidates()
@@ -246,11 +308,16 @@ class ProviderLLMPool(Provider):
         self,
         require_vision: bool = False,
         requested_model: str | None = None,
+        estimated_tokens: int = 0,
     ) -> tuple[list[tuple[PoolMember, Provider]], Any]:
         context, plugin_config = get_runtime()
         components = get_components()
         router = components[2] if len(components) >= 3 else None
         members = self._configured_members(plugin_config)
+        if require_vision and self._vision_unsupported_ids:
+            members = [
+                m for m in members if m.provider_id not in self._vision_unsupported_ids
+            ]
         if not members:
             raise ImageCaptionPoolError(
                 "模型池为空。请在插件配置的“模型池成员”中添加至少一个真实 Provider。"
@@ -280,15 +347,6 @@ class ProviderLLMPool(Provider):
         pool_max_attempts = (
             int(pool_cfg["max_attempts"] or 0) if pool_cfg else 0
         ) or num_retries_per_group
-        pool_request_timeout = (
-            float(pool_cfg["request_timeout_seconds"] or 0) if pool_cfg else 0
-        )
-        pool_stream_timeout = (
-            float(pool_cfg["stream_timeout"] or 0) if pool_cfg else 0
-        )
-        # Cache for text_chat / text_chat_stream
-        self._pool_request_timeout = pool_request_timeout
-        self._pool_stream_timeout = pool_stream_timeout
 
         # Build a set of all dedicated pool model/group names for routing matching
         all_dedicated = _resolve_dedicated_pools(plugin_config)
@@ -312,8 +370,6 @@ class ProviderLLMPool(Provider):
                 strict_group = bool(matched_pool["strict_group"])
                 pool_strategy = str(matched_pool.get("strategy") or "").strip() or strategy
                 pool_max_attempts = int(matched_pool.get("max_attempts") or 0) or num_retries_per_group
-                self._pool_request_timeout = float(matched_pool.get("request_timeout_seconds") or 0)
-                self._pool_stream_timeout = float(matched_pool.get("stream_timeout") or 0)
             elif router is not None:
                 resolved = router.resolve_target_group(cleaned_model)
                 if resolved != cleaned_model:
@@ -347,6 +403,27 @@ class ProviderLLMPool(Provider):
             except (TypeError, ValueError):
                 model_request_interval = 3.0
 
+            # Auto-enrich max_context_tokens from AstrBot provider_config when not explicitly set on member
+            if estimated_tokens > 0:
+                from dataclasses import replace as _dc_replace
+
+                enriched_members: list[PoolMember] = []
+                for m in members:
+                    if m.max_context_tokens <= 0:
+                        prov_obj = context.get_provider_by_id(m.provider_id)
+                        p_cfg = getattr(prov_obj, "provider_config", None) if prov_obj is not None else None
+                        if isinstance(p_cfg, dict) and p_cfg.get("max_context_tokens"):
+                            try:
+                                ctx_lim = int(p_cfg["max_context_tokens"])
+                                if ctx_lim > 0:
+                                    m = _dc_replace(m, max_context_tokens=ctx_lim)
+                            except (TypeError, ValueError):
+                                pass
+                    enriched_members.append(m)
+                members = enriched_members
+
+            enforce_hard_cap = bool(plugin_config.get("enable_hard_concurrency_cap", False))
+
             ordered_members = await router.order_candidates_with_fallback(
                 members,
                 strategy=pool_strategy,
@@ -357,6 +434,8 @@ class ProviderLLMPool(Provider):
                 congestion_latency_threshold_ms=congestion_latency_ms,
                 strict_group=strict_group,
                 request_interval_seconds=model_request_interval,
+                estimated_tokens=estimated_tokens,
+                enforce_hard_cap=enforce_hard_cap,
             )
         else:
             if target_group:
@@ -439,6 +518,10 @@ class ProviderLLMPool(Provider):
         provider_id = member.provider_id
         start_time = time.time()
         st = circuit_breaker.get_state(provider_id) if circuit_breaker else None
+        if circuit_breaker and hasattr(circuit_breaker, "try_acquire_half_open_probe"):
+            acquired = await circuit_breaker.try_acquire_half_open_probe(provider_id)
+            if not acquired:
+                raise LLMPoolError(f"节点 {provider_id} 正在进行半开探活，跳过重复并发探测。")
         if st:
             st.active_requests += 1
 
@@ -450,12 +533,27 @@ class ProviderLLMPool(Provider):
         # Prepare arguments (extra_body is managed by AstrBot Provider's custom_extra_body config)
         merged_kwargs = dict(call_kwargs)
 
-        # Key management: get provider keys and pick valid keys
+        # Key management: get provider keys and pick valid keys (with fair round-robin rotation)
         raw_keys = getattr(provider, "get_keys", lambda: [])() or []
         all_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
-        valid_keys = key_manager.get_valid_keys(provider_id, all_keys) if key_manager else all_keys
+        if key_manager and hasattr(key_manager, "get_ordered_valid_keys"):
+            valid_keys = key_manager.get_ordered_valid_keys(provider_id, all_keys)
+        elif key_manager:
+            valid_keys = key_manager.get_valid_keys(provider_id, all_keys)
+        else:
+            valid_keys = all_keys
         keys_to_try = valid_keys if valid_keys else [""]
         last_member_exc: Exception | None = None
+
+        # Fallback transpiler default tool name
+        default_tool: str | None = None
+        if func_tool and hasattr(func_tool, "names") and callable(getattr(func_tool, "names", None)):
+            try:
+                tool_names = func_tool.names()
+                if tool_names:
+                    default_tool = tool_names[0]
+            except Exception:
+                pass
 
         try:
             for key_idx, active_key in enumerate(keys_to_try, start=1):
@@ -484,7 +582,16 @@ class ProviderLLMPool(Provider):
                         ),
                         timeout=timeout_seconds,
                     )
-                    if not str(getattr(response, "completion_text", "") or "").strip():
+                    # Fallback transpiler: check if upstream leaked raw DSML markup
+                    if patch_dsml_response(response, default_tool_name=default_tool):
+                        logger.info(
+                            "llm pool: detected and transpiled DSML tool call from member %s (tools=%s)",
+                            provider_id,
+                            getattr(response, "tools_call_name", None),
+                        )
+
+                    has_tools = bool(getattr(response, "tools_call_name", None))
+                    if not str(getattr(response, "completion_text", "") or "").strip() and not has_tools:
                         raise LLMPoolError("上游模型返回了空内容。")
 
                     latency_ms = (time.time() - start_time) * 1000.0
@@ -512,7 +619,9 @@ class ProviderLLMPool(Provider):
                     return response
 
                 except asyncio.CancelledError:
-                    # Cancelled due to hedging competitor completing first; re-raise cleanly without error marking
+                    # Cancelled due to hedging competitor completing first; release probe slot cleanly
+                    if circuit_breaker and hasattr(circuit_breaker, "release_half_open_probe"):
+                        await circuit_breaker.release_half_open_probe(provider_id)
                     raise
                 except Exception as exc:
                     # Context sanitization rescue: if 400 format/MessageContent deserialization error,
@@ -543,7 +652,14 @@ class ProviderLLMPool(Provider):
                                     ),
                                     timeout=timeout_seconds,
                                 )
-                                if str(getattr(response, "completion_text", "") or "").strip():
+                                if patch_dsml_response(response, default_tool_name=default_tool):
+                                    logger.info(
+                                        "llm pool: detected and transpiled DSML tool call in retry from %s (tools=%s)",
+                                        provider_id,
+                                        getattr(response, "tools_call_name", None),
+                                    )
+                                has_retry_tools = bool(getattr(response, "tools_call_name", None))
+                                if str(getattr(response, "completion_text", "") or "").strip() or has_retry_tools:
                                     latency_ms = (time.time() - start_time) * 1000.0
                                     if key_manager and active_key:
                                         await key_manager.mark_key_success(provider_id, active_key)
@@ -567,8 +683,15 @@ class ProviderLLMPool(Provider):
                     if key_manager and active_key:
                         quarantined = await key_manager.mark_key_failure(provider_id, active_key, exc)
                         if quarantined and key_idx < len(keys_to_try):
+                            reason = (
+                                getattr(key_manager, "get_quarantine_reason", lambda p, k: "")(
+                                    provider_id, active_key
+                                )
+                                or "quarantined"
+                            )
                             logger.warning(
-                                "llm pool: key failed with auth error on %s, trying next key (%d/%d)",
+                                "llm pool: key failed (%s) on %s, trying next key (%d/%d)",
+                                reason,
                                 provider_id,
                                 key_idx,
                                 len(keys_to_try),
@@ -578,23 +701,16 @@ class ProviderLLMPool(Provider):
 
             # If loop finished without returning, record failure
             latency_ms = (time.time() - start_time) * 1000.0
-            error_text = safe_error("", last_member_exc)
+            error_text = safe_error("", last_member_exc).strip() or (
+                type(last_member_exc).__name__ if last_member_exc is not None else "UnknownError"
+            )
 
             if is_vision_unsupported_error(last_member_exc or ""):
                 logger.warning(
                     "llm pool: member %s reported image unsupported. Auto-marking supports_vision=False",
                     provider_id,
                 )
-                object.__setattr__(member, "supports_vision", False)
-                for m_cfg in plugin_config.get("members", []):
-                    if isinstance(m_cfg, dict) and m_cfg.get("provider_id") == provider_id:
-                        m_cfg["supports_vision"] = False
-                        if hasattr(plugin_config, "save_config"):
-                            try:
-                                plugin_config.save_config()
-                            except Exception:
-                                pass
-                        break
+                self._mark_member_vision_unsupported(plugin_config, provider_id)
 
             cat_name = "OtherError"
             if circuit_breaker:
@@ -648,15 +764,21 @@ class ProviderLLMPool(Provider):
         request_max_retries: int | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        metrics_store, circuit_breaker, _, key_manager = get_components()
+        metrics_store, circuit_breaker, router, key_manager = get_components()
         has_images = request_contains_image(
             image_urls=image_urls,
             contexts=contexts,
             extra_user_content_parts=extra_user_content_parts,
         )
+        estimated_tokens = estimate_request_tokens(
+            prompt=prompt,
+            contexts=contexts,
+            system_prompt=system_prompt,
+        )
         candidates, plugin_config = await self._resolve_candidates(
             require_vision=has_images,
             requested_model=model,
+            estimated_tokens=estimated_tokens,
         )
 
         failover = bool(plugin_config.get("failover", True))
@@ -664,9 +786,10 @@ class ProviderLLMPool(Provider):
             timeout_seconds = float(plugin_config.get("request_timeout_seconds", 22.0))
         except (TypeError, ValueError):
             timeout_seconds = 22.0
-        # Apply per-pool override
-        if self._pool_request_timeout and self._pool_request_timeout > 0:
-            timeout_seconds = self._pool_request_timeout
+        # Apply per-pool override (computed locally per request to avoid concurrent races)
+        pool_request_timeout, _ = self._resolve_pool_timeouts(plugin_config, model)
+        if pool_request_timeout > 0:
+            timeout_seconds = pool_request_timeout
         # Hard cap single attempt timeout at 30.0s to prevent 50s+ indefinite stalling
         timeout_seconds = min(max(timeout_seconds, 5.0), 30.0)
 
@@ -698,8 +821,10 @@ class ProviderLLMPool(Provider):
         remaining_candidates = list(candidates[:max_attempts])
 
         verbose = bool(plugin_config.get("verbose_logging", False))
+        enable_dynamic_hedging = bool(plugin_config.get("enable_dynamic_hedging", True))
         failures: list[tuple[str, str]] = []
         attempt_count = 0
+        safety_reject_count = 0
 
         def _record_inspector_success(hit_node_id: str, resp_obj: Any, grp: str | None = None) -> None:
             insp = get_inspector()
@@ -911,10 +1036,26 @@ class ProviderLLMPool(Provider):
                     return resp
                 except Exception as exc:
                     failures.append((member.provider_id, safe_error("", exc)))
+                    if is_non_retryable_client_error(exc):
+                        logger.warning("llm pool: non-retryable client input error on %s, aborting failover", member.provider_id)
+                        break
+                    if is_content_safety_error(exc):
+                        safety_reject_count += 1
+                        if safety_reject_count >= 2:
+                            logger.warning("llm pool: repeated content safety rejection, aborting failover")
+                            break
                     continue
 
-            # We have a same-group sibling! Wait up to hedging_delay for primary
+            # We have a same-group sibling! Compute adaptive group hedging delay when enabled
             effective_hedge_delay = hedging_delay
+            if enable_dynamic_hedging and router and hasattr(router, "compute_dynamic_hedging_delay"):
+                group_peers = [member, hedge_sibling[0]] + [
+                    cm for cm, _ in remaining_candidates if (cm.group_name or "default") == current_group
+                ]
+                effective_hedge_delay = router.compute_dynamic_hedging_delay(
+                    group_peers,
+                    hedging_delay,
+                )
             done, pending = await asyncio.wait({task_primary}, timeout=effective_hedge_delay)
             if task_primary in done:
                 try:
@@ -923,6 +1064,14 @@ class ProviderLLMPool(Provider):
                     return resp
                 except Exception as exc:
                     failures.append((member.provider_id, safe_error("", exc)))
+                    if is_non_retryable_client_error(exc):
+                        logger.warning("llm pool: non-retryable client input error on %s, aborting failover", member.provider_id)
+                        break
+                    if is_content_safety_error(exc):
+                        safety_reject_count += 1
+                        if safety_reject_count >= 2:
+                            logger.warning("llm pool: repeated content safety rejection, aborting failover")
+                            break
                     # Primary failed fast (e.g. 429). Now run the sibling immediately!
                     sibling_m, sibling_p = hedge_sibling
                     attempt_count += 1
@@ -1085,7 +1234,7 @@ class ProviderLLMPool(Provider):
         request_max_retries: int | None = None,
         **kwargs: Any,
     ) -> AsyncGenerator[LLMResponse, None]:
-        metrics_store, circuit_breaker, _, key_manager = get_components()
+        metrics_store, circuit_breaker, router, key_manager = get_components()
         stream_overall_start = time.time()
         insp = get_inspector()
         capture_stream = bool(insp and insp.is_active())
@@ -1096,9 +1245,15 @@ class ProviderLLMPool(Provider):
             contexts=contexts,
             extra_user_content_parts=extra_user_content_parts,
         )
+        estimated_tokens = estimate_request_tokens(
+            prompt=prompt,
+            contexts=contexts,
+            system_prompt=system_prompt,
+        )
         candidates, plugin_config = await self._resolve_candidates(
             require_vision=has_images,
             requested_model=model,
+            estimated_tokens=estimated_tokens,
         )
 
         failover = bool(plugin_config.get("failover", True))
@@ -1106,9 +1261,10 @@ class ProviderLLMPool(Provider):
             base_stream_timeout = float(plugin_config.get("stream_timeout", 15))
         except (TypeError, ValueError):
             base_stream_timeout = 15.0
-        # Apply per-pool override
-        if self._pool_stream_timeout and self._pool_stream_timeout > 0:
-            base_stream_timeout = self._pool_stream_timeout
+        # Apply per-pool override (computed locally per request to avoid concurrent races)
+        _, pool_stream_timeout = self._resolve_pool_timeouts(plugin_config, model)
+        if pool_stream_timeout > 0:
+            base_stream_timeout = pool_stream_timeout
         base_stream_timeout = min(max(base_stream_timeout, 3.0), 300.0)
 
         # Chunk interval watchdog (stall detector)
@@ -1124,46 +1280,43 @@ class ProviderLLMPool(Provider):
             retry_after_seconds = 0.0
         retry_after_seconds = min(max(retry_after_seconds, 0.0), 30.0)
 
+        enable_hedging = bool(plugin_config.get("enable_hedging", True))
+        try:
+            hedging_delay = float(plugin_config.get("hedging_delay_seconds", 14.0))
+        except (TypeError, ValueError):
+            hedging_delay = 14.0
+        hedging_delay = min(max(hedging_delay, 0.1), 60.0)
+
         # Candidates are already sliced per-group by max_attempts_per_group in fallback order.
         # If failover is disabled, only attempt the very first candidate.
         max_attempts = len(candidates) if failover else 1
+        remaining_candidates = list(candidates[:max_attempts])
 
         verbose = bool(plugin_config.get("verbose_logging", False))
+        enable_dynamic_hedging = bool(plugin_config.get("enable_dynamic_hedging", True))
         failures: list[tuple[str, str]] = []
+        attempt_index = 0
+        safety_reject_count = 0
 
-        for attempt_index, (member, provider) in enumerate(
-            candidates[:max_attempts],
-            start=1,
-        ):
-            # retry_after: wait before retrying after a failure (skip on first attempt)
-            if attempt_index > 1 and retry_after_seconds > 0.0:
-                if verbose:
-                    logger.info(
-                        "llm pool stream: waiting %.1fs before retry (retry_after)",
-                        retry_after_seconds,
-                    )
-                await asyncio.sleep(retry_after_seconds)
+        async def _open_stream_first_chunk(
+            *,
+            member: PoolMember,
+            provider: Any,
+            attempt_idx: int,
+            attempt_timeout: float,
+        ) -> tuple[Any, Any, str, float, float, float, PoolMember, Any, Any]:
+            """Acquire the first chunk from a single streaming candidate.
 
+            Transfers ownership of ``gen`` and ``st.active_requests`` to the caller on
+            success; cleans up both automatically on failure or cancellation.
+            """
             provider_id = member.provider_id
             start_time = time.time()
-            first_token_time: float | None = None
-
-            # Ladder TTFT timeout: First attempt gets base_stream_timeout (15s);
-            # subsequent attempts get slight ladder increment (+3s per attempt), capped at 30s
-            attempt_stream_timeout = min(base_stream_timeout + (attempt_index - 1) * 3.0, 30.0)
-            attempt_stream_timeout = min(member.get_effective_timeout(attempt_stream_timeout), 30.0)
-
-            if verbose:
-                logger.info(
-                    "llm pool stream request: group=%s member=%s attempt=%d/%d timeout=%.1fs",
-                    member.group_name or "default",
-                    provider_id,
-                    attempt_index,
-                    max_attempts,
-                    attempt_stream_timeout,
-                )
-
             st = circuit_breaker.get_state(provider_id) if circuit_breaker else None
+            if circuit_breaker and hasattr(circuit_breaker, "try_acquire_half_open_probe"):
+                acquired = await circuit_breaker.try_acquire_half_open_probe(provider_id)
+                if not acquired:
+                    raise LLMPoolError(f"节点 {provider_id} 正在进行半开探活，跳过重复并发探测。")
             if st:
                 st.active_requests += 1
 
@@ -1172,17 +1325,19 @@ class ProviderLLMPool(Provider):
             if router and hasattr(router, "mark_dispatched"):
                 router.mark_dispatched(member)
 
-            # Prepare arguments (extra_body is managed by AstrBot Provider's custom_extra_body config)
             call_kwargs = dict(kwargs)
-
-            # Key management: get provider keys and filter valid keys
             raw_keys = getattr(provider, "get_keys", lambda: [])() or []
             all_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
-            valid_keys = key_manager.get_valid_keys(provider_id, all_keys) if key_manager else all_keys
+            if key_manager and hasattr(key_manager, "get_ordered_valid_keys"):
+                valid_keys = key_manager.get_ordered_valid_keys(provider_id, all_keys)
+            elif key_manager:
+                valid_keys = key_manager.get_valid_keys(provider_id, all_keys)
+            else:
+                valid_keys = all_keys
             keys_to_try = valid_keys if valid_keys else [""]
 
-            member_succeeded = False
-            last_member_exc = None
+            last_member_exc: Exception | None = None
+            handed_off = False
 
             try:
                 for key_idx, active_key in enumerate(keys_to_try, start=1):
@@ -1210,201 +1365,386 @@ class ProviderLLMPool(Provider):
                             request_max_retries=1,
                             **call_kwargs,
                         )
-
-                        # Attempt to get the very first chunk under ladder TTFT timeout
                         first_chunk = await asyncio.wait_for(
                             gen.__anext__(),
-                            timeout=attempt_stream_timeout,
+                            timeout=attempt_timeout,
                         )
                         first_token_time = time.time()
                         ttft_ms = (first_token_time - start_time) * 1000.0
-
-                        # First token arrived! Yield it and lock onto this provider.
-                        if capture_stream:
-                            c_txt = (
-                                getattr(first_chunk, "completion_text", None)
-                                or getattr(first_chunk, "text", None)
-                                or (str(first_chunk) if isinstance(first_chunk, str) else "")
-                            )
-                            if c_txt:
-                                captured_chunks.append(c_txt)
-                        yield first_chunk
-
-                        # Continue consuming remaining chunks with watchdog for mid-stream stalls
-                        while True:
+                        handed_off = True
+                        return (
+                            gen,
+                            first_chunk,
+                            active_key,
+                            start_time,
+                            first_token_time,
+                            ttft_ms,
+                            member,
+                            provider,
+                            st,
+                        )
+                    except asyncio.CancelledError:
+                        if circuit_breaker and hasattr(circuit_breaker, "release_half_open_probe"):
+                            await circuit_breaker.release_half_open_probe(provider_id)
+                        if gen is not None and hasattr(gen, "aclose"):
                             try:
-                                next_chunk = await asyncio.wait_for(
-                                    gen.__anext__(),
-                                    timeout=chunk_stall_timeout,
-                                )
-                                if capture_stream:
-                                    c_txt = (
-                                        getattr(next_chunk, "completion_text", None)
-                                        or getattr(next_chunk, "text", None)
-                                        or (str(next_chunk) if isinstance(next_chunk, str) else "")
-                                    )
-                                    if c_txt:
-                                        captured_chunks.append(c_txt)
-                                yield next_chunk
-                            except StopAsyncIteration:
-                                break
-
-                        total_latency_ms = (time.time() - start_time) * 1000.0
-                        if key_manager and active_key:
-                            await key_manager.mark_key_success(provider_id, active_key)
-                        if circuit_breaker:
-                            await circuit_breaker.mark_success(
-                                provider_id,
-                                latency_ms=total_latency_ms,
-                                ttft_ms=ttft_ms,
-                            )
-                        if metrics_store:
-                            await metrics_store.record_request(
-                                group_name=member.group_name or "default",
-                                node_id=provider_id,
-                                model_name=member.model_name or str(getattr(provider, "get_model", lambda: "")() or ""),
-                                is_stream=True,
-                                ttft_ms=ttft_ms,
-                                total_latency_ms=total_latency_ms,
-                                status="SUCCESS",
-                            )
-                        if capture_stream and insp:
-                            try:
-                                insp.record_interaction(
-                                    model=model,
-                                    group_name=member.group_name or "default",
-                                    hit_node=provider_id,
-                                    is_stream=True,
-                                    prompt=prompt,
-                                    contexts=contexts,
-                                    system_prompt=system_prompt,
-                                    image_urls=image_urls,
-                                    response_text="".join(captured_chunks),
-                                    tool_calls=None,
-                                    status="SUCCESS",
-                                    total_latency_ms=total_latency_ms,
-                                    ttft_ms=ttft_ms,
-                                    attempts=[{"node_id": pid, "error": err} for pid, err in failures],
-                                )
+                                await gen.aclose()
                             except Exception:
                                 pass
-                        member_succeeded = True
-                        return
-
+                        raise
                     except StopAsyncIteration:
-                        total_latency_ms = (time.time() - start_time) * 1000.0
-                        if first_token_time is not None:
-                            if capture_stream and insp:
-                                try:
-                                    insp.record_interaction(
-                                        model=model,
-                                        group_name=member.group_name or "default",
-                                        hit_node=provider_id,
-                                        is_stream=True,
-                                        prompt=prompt,
-                                        contexts=contexts,
-                                        system_prompt=system_prompt,
-                                        image_urls=image_urls,
-                                        response_text="".join(captured_chunks),
-                                        tool_calls=None,
-                                        status="SUCCESS",
-                                        total_latency_ms=total_latency_ms,
-                                        ttft_ms=ttft_ms,
-                                        attempts=[{"node_id": pid, "error": err} for pid, err in failures],
-                                    )
-                                except Exception:
-                                    pass
-                            member_succeeded = True
-                            return
-                        error_text = "Upstream stream ended with no content"
-                        last_member_exc = LLMPoolError(error_text)
-                        failures.append((provider_id, error_text))
+                        if gen is not None and hasattr(gen, "aclose"):
+                            try:
+                                await gen.aclose()
+                            except Exception:
+                                pass
+                        last_member_exc = LLMPoolError("Upstream stream ended with no content")
+                        break
                     except Exception as exc:
-                        if first_token_time is not None:
-                            # Stall error or disconnect occurred AFTER first token was already sent
-                            logger.error(
-                                "llm pool stream error/stall mid-generation on member=%s: %s",
-                                provider_id,
-                                safe_error("", exc),
-                            )
-                            raise
-
+                        if gen is not None and hasattr(gen, "aclose"):
+                            try:
+                                await gen.aclose()
+                            except Exception:
+                                pass
                         last_member_exc = exc
-                        # Check if key failed with 401/auth; quarantine and retry next key in provider!
                         if key_manager and active_key:
                             quarantined = await key_manager.mark_key_failure(provider_id, active_key, exc)
                             if quarantined and key_idx < len(keys_to_try):
+                                reason = (
+                                    getattr(key_manager, "get_quarantine_reason", lambda p, k: "")(
+                                        provider_id, active_key
+                                    )
+                                    or "quarantined"
+                                )
                                 logger.warning(
-                                    "llm pool stream: key auth error on %s, trying next key (%d/%d)",
+                                    "llm pool stream: key failed (%s) on %s, trying next key (%d/%d)",
+                                    reason,
                                     provider_id,
                                     key_idx,
                                     len(keys_to_try),
                                 )
                                 continue
                         break
-                    finally:
-                        if gen is not None and hasattr(gen, "aclose"):
-                            try:
-                                await gen.aclose()
-                            except Exception:
-                                pass
 
-                if not member_succeeded:
-                    total_latency_ms = (time.time() - start_time) * 1000.0
-                    error_text = safe_error("", last_member_exc)
-                    failures.append((provider_id, error_text))
+                total_latency_ms = (time.time() - start_time) * 1000.0
+                error_text = safe_error("", last_member_exc).strip() or (
+                    type(last_member_exc).__name__ if last_member_exc is not None else "UnknownError"
+                )
 
-                    # Auto-learn: If upstream model specifically does not support image input,
-                    # dynamically disable supports_vision for this node so future image requests bypass it directly!
-                    if is_vision_unsupported_error(last_member_exc or ""):
-                        logger.warning(
-                            "llm pool stream: member %s reported image unsupported. Auto-marking supports_vision=False",
-                            provider_id,
-                        )
-                        object.__setattr__(member, "supports_vision", False)
-                        for m_cfg in plugin_config.get("members", []):
-                            if isinstance(m_cfg, dict) and m_cfg.get("provider_id") == provider_id:
-                                m_cfg["supports_vision"] = False
-                                if hasattr(plugin_config, "save_config"):
-                                    try:
-                                        plugin_config.save_config()
-                                    except Exception:
-                                        pass
-                                break
-
-                    cat_name = "OtherError"
-                    if circuit_breaker:
-                        effective_cd = member.get_effective_cooldown(circuit_breaker.cooldown_time)
-                        custom_cd = effective_cd if (member.aggressive_mode or member.cooldown_seconds > 0.0) else None
-                        _, cat, _ = await circuit_breaker.mark_failure(
-                            provider_id,
-                            last_member_exc or "UnknownError",
-                            custom_cooldown=custom_cd,
-                            latency_ms=total_latency_ms,
-                            is_aggressive=member.aggressive_mode,
-                        )
-                        cat_name = cat.value
-                    if metrics_store:
-                        await metrics_store.record_request(
-                            group_name=member.group_name or "default",
-                            node_id=provider_id,
-                            model_name=member.model_name or "",
-                            is_stream=True,
-                            total_latency_ms=total_latency_ms,
-                            status="FAILED",
-                            error_type=cat_name,
-                            error_msg=error_text[:300],
-                        )
-
+                if is_vision_unsupported_error(last_member_exc or ""):
                     logger.warning(
-                        "llm pool member stream failed before first token: member=%s attempt=%d/%d error=%s",
+                        "llm pool stream: member %s reported image unsupported. Auto-marking supports_vision=False",
                         provider_id,
-                        attempt_index,
-                        max_attempts,
-                        error_text,
                     )
-                    continue
+                    self._mark_member_vision_unsupported(plugin_config, provider_id)
+
+                cat_name = "OtherError"
+                if circuit_breaker:
+                    effective_cd = member.get_effective_cooldown(circuit_breaker.cooldown_time)
+                    custom_cd = effective_cd if (member.aggressive_mode or member.cooldown_seconds > 0.0) else None
+                    _, cat, _ = await circuit_breaker.mark_failure(
+                        provider_id,
+                        last_member_exc or "UnknownError",
+                        custom_cooldown=custom_cd,
+                        latency_ms=total_latency_ms,
+                        is_aggressive=member.aggressive_mode,
+                    )
+                    cat_name = cat.value
+                if metrics_store:
+                    await metrics_store.record_request(
+                        group_name=member.group_name or "default",
+                        node_id=provider_id,
+                        model_name=member.model_name or "",
+                        is_stream=True,
+                        total_latency_ms=total_latency_ms,
+                        status="FAILED",
+                        error_type=cat_name,
+                        error_msg=error_text[:300],
+                    )
+
+                logger.warning(
+                    "llm pool member stream failed before first token: member=%s attempt=%d/%d error=%s",
+                    provider_id,
+                    attempt_idx,
+                    max_attempts,
+                    error_text,
+                )
+                raise last_member_exc or LLMPoolError(error_text)
             finally:
+                if not handed_off and st:
+                    st.active_requests = max(0, st.active_requests - 1)
+
+        winner_bundle: tuple[Any, Any, str, float, float, float, PoolMember, Any, Any] | None = None
+
+        while remaining_candidates and winner_bundle is None:
+            # retry_after: wait before retrying after a failure (skip on first attempt)
+            if attempt_index > 0 and retry_after_seconds > 0.0:
+                if verbose:
+                    logger.info(
+                        "llm pool stream: waiting %.1fs before retry (retry_after)",
+                        retry_after_seconds,
+                    )
+                await asyncio.sleep(retry_after_seconds)
+
+            member, provider = remaining_candidates.pop(0)
+            attempt_index += 1
+            current_group = member.group_name or "default"
+
+            # Ladder TTFT timeout: First attempt gets base_stream_timeout (15s);
+            # subsequent attempts get slight ladder increment (+3s per attempt), capped at 30s
+            attempt_stream_timeout = min(base_stream_timeout + (attempt_index - 1) * 3.0, 30.0)
+            attempt_stream_timeout = min(member.get_effective_timeout(attempt_stream_timeout), 30.0)
+
+            # Check if a same-group sibling is available for TTFT hedging
+            hedge_sibling = None
+            if enable_hedging and failover and attempt_stream_timeout > hedging_delay:
+                for idx, (cand_m, cand_p) in enumerate(remaining_candidates):
+                    if (cand_m.group_name or "default") == current_group:
+                        hedge_sibling = remaining_candidates.pop(idx)
+                        break
+
+            if verbose:
+                logger.info(
+                    "llm pool stream request: group=%s member=%s attempt=%d/%d timeout=%.1fs",
+                    current_group,
+                    member.provider_id,
+                    attempt_index,
+                    max_attempts,
+                    attempt_stream_timeout,
+                )
+
+            attempt_start_time = time.time()
+            task_primary = asyncio.create_task(
+                _open_stream_first_chunk(
+                    member=member,
+                    provider=provider,
+                    attempt_idx=attempt_index,
+                    attempt_timeout=attempt_stream_timeout,
+                )
+            )
+
+            if hedge_sibling is None:
+                try:
+                    winner_bundle = await task_primary
+                    break
+                except Exception as exc:
+                    failures.append((member.provider_id, safe_error("", exc)))
+                    if is_non_retryable_client_error(exc):
+                        logger.warning("llm pool stream: non-retryable client input error on %s, aborting failover", member.provider_id)
+                        break
+                    if is_content_safety_error(exc):
+                        safety_reject_count += 1
+                        if safety_reject_count >= 2:
+                            logger.warning("llm pool stream: repeated content safety rejection, aborting failover")
+                            break
+                    continue
+
+            # Compute adaptive group hedging delay for streaming TTFT
+            effective_stream_hedge = hedging_delay
+            if enable_dynamic_hedging and router and hasattr(router, "compute_dynamic_hedging_delay"):
+                group_peers = [member, hedge_sibling[0]] + [
+                    cm for cm, _ in remaining_candidates if (cm.group_name or "default") == current_group
+                ]
+                effective_stream_hedge = router.compute_dynamic_hedging_delay(
+                    group_peers,
+                    hedging_delay,
+                )
+
+            # Wait up to effective_stream_hedge for primary's first token
+            done, _ = await asyncio.wait({task_primary}, timeout=effective_stream_hedge)
+            if task_primary in done:
+                try:
+                    winner_bundle = task_primary.result()
+                    break
+                except Exception as exc:
+                    failures.append((member.provider_id, safe_error("", exc)))
+                    if is_non_retryable_client_error(exc):
+                        logger.warning("llm pool stream: non-retryable client input error on %s, aborting failover", member.provider_id)
+                        break
+                    if is_content_safety_error(exc):
+                        safety_reject_count += 1
+                        if safety_reject_count >= 2:
+                            logger.warning("llm pool stream: repeated content safety rejection, aborting failover")
+                            break
+                    # Primary failed fast: put sibling back at the front so it runs next immediately
+                    remaining_candidates.insert(0, hedge_sibling)
+                    continue
+
+            # Primary is still waiting for first token past hedging_delay: launch speculative stream hedge!
+            sibling_m, sibling_p = hedge_sibling
+            attempt_index += 1
+            sibling_timeout = min(base_stream_timeout + (attempt_index - 1) * 3.0, 30.0)
+            sibling_timeout = min(sibling_m.get_effective_timeout(sibling_timeout), 30.0)
+            if verbose:
+                logger.info(
+                    "llm pool stream: primary %s slow TTFT (>%.1fs), launching speculative hedge on %s",
+                    member.provider_id,
+                    hedging_delay,
+                    sibling_m.provider_id,
+                )
+
+            task_hedge = asyncio.create_task(
+                _open_stream_first_chunk(
+                    member=sibling_m,
+                    provider=sibling_p,
+                    attempt_idx=attempt_index,
+                    attempt_timeout=sibling_timeout,
+                )
+            )
+
+            racing_tasks = {
+                task_primary: member.provider_id,
+                task_hedge: sibling_m.provider_id,
+            }
+            winner_node_id: str | None = None
+
+            while racing_tasks:
+                done_set, pending_set = await asyncio.wait(
+                    set(racing_tasks.keys()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for finished_task in done_set:
+                    node_id = racing_tasks.pop(finished_task)
+                    try:
+                        bundle = finished_task.result()
+                        if winner_bundle is None:
+                            winner_bundle = bundle
+                            winner_node_id = node_id
+                            for pending_task in pending_set:
+                                pending_task.cancel()
+                        else:
+                            # Secondary also finished in the same tick; clean up its generator/state
+                            extra_gen, _, _, _, _, _, _, _, extra_st = bundle
+                            if extra_gen is not None and hasattr(extra_gen, "aclose"):
+                                try:
+                                    await extra_gen.aclose()
+                                except Exception:
+                                    pass
+                            if extra_st:
+                                extra_st.active_requests = max(0, extra_st.active_requests - 1)
+                    except Exception as task_exc:
+                        failures.append((node_id, safe_error("", task_exc)))
+
+                if winner_bundle is not None:
+                    if pending_set:
+                        await asyncio.gather(*pending_set, return_exceptions=True)
+                    if metrics_store and hasattr(metrics_store, "record_hedge") and winner_node_id:
+                        sibling_won = winner_node_id == sibling_m.provider_id
+                        elapsed_s = time.time() - attempt_start_time
+                        saved_ms = max(0.0, (attempt_stream_timeout - elapsed_s) * 1000.0) if sibling_won else 0.0
+                        try:
+                            await metrics_store.record_hedge(
+                                group_name=current_group,
+                                primary_node=member.provider_id,
+                                sibling_node=sibling_m.provider_id,
+                                winner_node=winner_node_id,
+                                sibling_won=sibling_won,
+                                saved_ms=saved_ms,
+                            )
+                        except Exception:
+                            pass
+                    break
+
+        if winner_bundle is not None:
+            (
+                gen,
+                first_chunk,
+                active_key,
+                start_time,
+                first_token_time,
+                ttft_ms,
+                member,
+                provider,
+                st,
+            ) = winner_bundle
+            provider_id = member.provider_id
+            try:
+                if capture_stream:
+                    c_txt = (
+                        getattr(first_chunk, "completion_text", None)
+                        or getattr(first_chunk, "text", None)
+                        or (str(first_chunk) if isinstance(first_chunk, str) else "")
+                    )
+                    if c_txt:
+                        captured_chunks.append(c_txt)
+                yield first_chunk
+
+                # Continue consuming remaining chunks with watchdog for mid-stream stalls
+                while True:
+                    try:
+                        next_chunk = await asyncio.wait_for(
+                            gen.__anext__(),
+                            timeout=chunk_stall_timeout,
+                        )
+                        if capture_stream:
+                            c_txt = (
+                                getattr(next_chunk, "completion_text", None)
+                                or getattr(next_chunk, "text", None)
+                                or (str(next_chunk) if isinstance(next_chunk, str) else "")
+                            )
+                            if c_txt:
+                                captured_chunks.append(c_txt)
+                        yield next_chunk
+                    except StopAsyncIteration:
+                        break
+
+                total_latency_ms = (time.time() - start_time) * 1000.0
+                if key_manager and active_key:
+                    await key_manager.mark_key_success(provider_id, active_key)
+                if circuit_breaker:
+                    await circuit_breaker.mark_success(
+                        provider_id,
+                        latency_ms=total_latency_ms,
+                        ttft_ms=ttft_ms,
+                    )
+                if metrics_store:
+                    await metrics_store.record_request(
+                        group_name=member.group_name or "default",
+                        node_id=provider_id,
+                        model_name=member.model_name or str(getattr(provider, "get_model", lambda: "")() or ""),
+                        is_stream=True,
+                        ttft_ms=ttft_ms,
+                        total_latency_ms=total_latency_ms,
+                        status="SUCCESS",
+                    )
+                if capture_stream and insp:
+                    try:
+                        full_stream_text = "".join(captured_chunks)
+                        stream_tcs = None
+                        if has_dsml(full_stream_text):
+                            _, stream_tcs = parse_dsml_tool_calls(full_stream_text)
+                        insp.record_interaction(
+                            model=model,
+                            group_name=member.group_name or "default",
+                            hit_node=provider_id,
+                            is_stream=True,
+                            prompt=prompt,
+                            contexts=contexts,
+                            system_prompt=system_prompt,
+                            image_urls=image_urls,
+                            response_text=full_stream_text,
+                            tool_calls=stream_tcs,
+                            status="SUCCESS",
+                            total_latency_ms=total_latency_ms,
+                            ttft_ms=ttft_ms,
+                            attempts=[{"node_id": pid, "error": err} for pid, err in failures],
+                        )
+                    except Exception:
+                        pass
+                return
+            except Exception as exc:
+                logger.error(
+                    "llm pool stream error/stall mid-generation on member=%s: %s",
+                    provider_id,
+                    safe_error("", exc),
+                )
+                raise
+            finally:
+                if gen is not None and hasattr(gen, "aclose"):
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
                 if st:
                     st.active_requests = max(0, st.active_requests - 1)
 

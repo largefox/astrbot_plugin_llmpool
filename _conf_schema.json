@@ -118,6 +118,18 @@
     "default": 24.0,
     "hint": "主节点请求发出后超过此秒数未返回时触发并发对冲（针对长文本/思考模型生成耗时较长的场景，默认 24.0 秒）。"
   },
+  "enable_dynamic_hedging": {
+    "description": "启用分组自适应对冲阈值 (Dynamic Hedging)",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后按各模型组健康节点历史 EWMA 延迟自动计算对冲触发时间（clamp(1.8×均耗, 3s, 全局阈值)），快组更快抢跑、慢组不浪费额度。"
+  },
+  "enable_hard_concurrency_cap": {
+    "description": "启用并发/RPM 满载硬准入溢流 (Hard Cap Spillover)",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，当某梯队全部节点均达到 max_parallel_requests 或 RPM 上限时，突发流量将直接溢流至下一梯队，避免硬打上游触发 429。"
+  },
   "retry_after_seconds": {
     "description": "重试最小等待间隔 (秒)",
     "type": "float",

@@ -26,12 +26,18 @@ class MetricsStore:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
     def _init_db(self) -> None:
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode = WAL;")
+                cursor.execute("PRAGMA synchronous = NORMAL;")
+            except sqlite3.DatabaseError:
+                pass
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS request_metrics (
@@ -182,8 +188,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_node_stats(self, window_seconds: float = 86400.0) -> list[dict[str, Any]]:
         """Get per-node statistics (success rate, latency, request count) in the last window."""
@@ -233,8 +238,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_hourly_profile(
         self,
@@ -312,8 +316,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_recent_logs(
         self,
@@ -403,8 +406,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_latest_records(self, limit: int = 5) -> list[dict[str, Any]]:
         """Return the most recent N successful/failed records, newest first."""
@@ -438,8 +440,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_logs_near_timestamp(
         self,
@@ -488,8 +489,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def cleanup_old_metrics(self, retention_days: int = 14) -> int:
         """Prune records older than retention_days."""
@@ -942,8 +942,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def record_hedge(
         self,
@@ -1075,8 +1074,7 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_hedging_stats(self, window_seconds: float = 86400.0) -> dict[str, Any]:
         """Compute speculative hedging racing stats and saved latency."""
@@ -1144,11 +1142,10 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)
 
     async def get_weekly_heatmap(self, days: int = 7) -> dict[str, Any]:
-        """Compute 7x24 weekly heatmap matrix for request traffic and latency."""
+        """Compute 7x24 weekly heatmap matrix using SQL-side aggregation."""
         cutoff = time.time() - (days * 86400.0)
 
         def _query() -> dict[str, Any]:
@@ -1158,12 +1155,14 @@ class MetricsStore:
                 cursor.execute(
                     """
                     SELECT
-                        timestamp,
-                        hour_of_day,
-                        total_latency_ms,
-                        status
+                        ((CAST(strftime('%w', timestamp, 'unixepoch', 'localtime') AS INTEGER) + 6) % 7) AS weekday_idx,
+                        (hour_of_day % 24) AS hour_idx,
+                        COUNT(*) AS requests,
+                        SUM(CASE WHEN status != 'SUCCESS' THEN 1 ELSE 0 END) AS failures,
+                        SUM(COALESCE(total_latency_ms, 0.0)) AS total_latency
                     FROM request_metrics
                     WHERE timestamp >= ?
+                    GROUP BY weekday_idx, hour_idx
                     """,
                     (cutoff,),
                 )
@@ -1179,22 +1178,20 @@ class MetricsStore:
                 total_volume = 0
 
                 for row in cursor.fetchall():
-                    ts = float(row["timestamp"])
-                    import datetime
-                    dt = datetime.datetime.fromtimestamp(ts)
-                    w = dt.weekday()
-                    h = int(row["hour_of_day"]) % 24
-                    lat = float(row["total_latency_ms"] or 0.0)
-                    is_fail = 1 if row["status"] != "SUCCESS" else 0
+                    w = int(row["weekday_idx"]) % 7
+                    h = int(row["hour_idx"]) % 24
+                    reqs = int(row["requests"] or 0)
+                    fails = int(row["failures"] or 0)
+                    tot_lat = float(row["total_latency"] or 0.0)
 
                     cell = matrix[w][h]
-                    cell["requests"] += 1
-                    cell["failures"] += is_fail
-                    cell["total_latency"] += lat
-                    total_volume += 1
+                    cell["requests"] = reqs
+                    cell["failures"] = fails
+                    cell["total_latency"] = tot_lat
+                    total_volume += reqs
 
-                    if cell["requests"] > max_requests:
-                        max_requests = cell["requests"]
+                    if reqs > max_requests:
+                        max_requests = reqs
                         peak_day = w
                         peak_hour = h
 
@@ -1233,5 +1230,4 @@ class MetricsStore:
             finally:
                 conn.close()
 
-        async with self._lock:
-            return await asyncio.to_thread(_query)
+        return await asyncio.to_thread(_query)

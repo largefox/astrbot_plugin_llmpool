@@ -8,6 +8,7 @@ try:
     from .constants import (
         IMAGE_CAPTION_REFERENCE_KEYS,
         POOL_DEFAULT_CONFIG,
+        POOL_MODALITIES,
         POOL_MODEL_NAME,
         POOL_PROVIDER_ID,
         POOL_PROVIDER_TYPE,
@@ -16,6 +17,7 @@ except ImportError:  # Standalone unit tests from the repository root.
     from constants import (
         IMAGE_CAPTION_REFERENCE_KEYS,
         POOL_DEFAULT_CONFIG,
+        POOL_MODALITIES,
         POOL_MODEL_NAME,
         POOL_PROVIDER_ID,
         POOL_PROVIDER_TYPE,
@@ -138,6 +140,7 @@ def build_canonical_dedicated_configs(plugin_config: Any = None) -> list[dict[st
             "enable": True,
             "model": p["model_name"],
             "key": [],
+            "modalities": list(POOL_MODALITIES),
             "hint": f"插件管理的专用节点池路由入口 ({p['id']})；无需填写 API Key 或 API Base URL。",
         }
         configs.append(cfg)
@@ -347,6 +350,62 @@ def reconcile_default_config(
     )
 
 
+def detect_pool_selection(
+    configs: Any,
+    pool_ids: set[str] | frozenset[str],
+) -> dict[str, bool]:
+    """Report whether any pool provider occupies a chat or fallback slot.
+
+    AstrBot 4.30 renamed the root ``agent_runner`` block to ``agent`` and keeps
+    the selected model under ``agent.config.model``.  Reading only the legacy
+    key made the dashboard report "pool not selected" on a correct
+    configuration, so both layouts are accepted here.
+
+    Args:
+        configs: A single config mapping or an iterable of config mappings.
+        pool_ids: Provider IDs that belong to the plugin.
+
+    Returns:
+        ``{"is_chat_model": bool, "is_fallback_model": bool}``.
+    """
+    state = {"is_chat_model": False, "is_fallback_model": False}
+    pool_ids = {str(pid).strip() for pid in pool_ids if str(pid).strip()}
+    if not pool_ids:
+        return state
+
+    if isinstance(configs, dict) or hasattr(configs, "get"):
+        candidates: list[Any] = [configs]
+    elif isinstance(configs, (list, tuple, set)):
+        candidates = list(configs)
+    else:
+        return state
+
+    for conf in candidates:
+        if conf is None or not hasattr(conf, "get"):
+            continue
+        agent = conf.get("agent")
+        if not isinstance(agent, dict):
+            agent = conf.get("agent_runner")
+        if not isinstance(agent, dict):
+            continue
+        runtime = _clean_id(agent.get("runtime") or agent.get("runner_type"))
+        if runtime and runtime not in ("astrbot", "local"):
+            continue
+        agent_cfg = agent.get("config")
+        model_cfg = agent_cfg.get("model") if isinstance(agent_cfg, dict) else None
+        if not isinstance(model_cfg, dict):
+            continue
+        if _clean_id(model_cfg.get("provider_id")) in pool_ids:
+            state["is_chat_model"] = True
+        fallback_ids = model_cfg.get("fallback_provider_ids") or []
+        if isinstance(fallback_ids, list) and any(
+            _clean_id(fid) in pool_ids for fid in fallback_ids
+        ):
+            state["is_fallback_model"] = True
+
+    return state
+
+
 def sanitize_plugin_members(
     plugin_config: Any,
     aliases: set[str] | frozenset[str],
@@ -402,7 +461,15 @@ def _instance_matches_canonical(
     configured_model = _clean_id(config.get("model"))
     get_model = getattr(instance, "get_model", None)
     runtime_model = _clean_id(get_model()) if callable(get_model) else configured_model
-    return configured_model == target_model and runtime_model == target_model
+    if configured_model != target_model or runtime_model != target_model:
+        return False
+    # AstrBot >= 4.30 uses ``modalities`` to decide whether a provider may
+    # receive images and tools.  Reload the instance when the canonical config
+    # gained a modality list so long-lived processes pick it up immediately.
+    target_modalities = (canonical_config or {}).get("modalities")
+    if isinstance(target_modalities, list):
+        return list(config.get("modalities") or []) == list(target_modalities)
+    return True
 
 
 @asynccontextmanager
